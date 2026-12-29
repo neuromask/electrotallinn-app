@@ -9,8 +9,8 @@
     </b-form-group>
     <b-button variant="primary" id="cur-position" @click="getUserPos"><b-icon-geo-alt-fill /></b-button>
     <client-only>
-      <!--<l-map id="map" ref="etMap" @ready="initLeaflet()" :zoom="zoom" :options="mapOptions" :center="center">-->
-      <l-map id="map" ref="etMap" :zoom="zoom" :options="mapOptions" :center="center">
+      <!-- initMap() is idempotent: called by the `ready` event of l-map -->
+      <l-map id="map" ref="etMap" @ready="initMap" :zoom="zoom" :options="mapOptions" :center="center">
         <l-control-attribution :position="attributionPosition" :prefix="attributionPrefix"/>
         <l-control-zoom :position="zoomPosition" />
         <l-control-scale :imperial="imperial" :position="scalePosition" />
@@ -44,6 +44,17 @@
 <script>
 
 import mapStyle from '@/assets/json/mapStyle.json'
+
+// Leaflet does not retry a tile that failed to load (network error, 429/5xx from
+// the tile server): the empty square stays on the map until it is moved again.
+// Retry such tiles a few times with an increasing delay.
+const TILE_RETRIES = 3
+const TILE_RETRY_DELAY = 700
+
+// googleMutant is served from our own domain (static/vendor) instead of unpkg.com:
+// the CDN is sometimes slow or unavailable, and without the plugin
+// `L.gridLayer.googleMutant` does not exist at all.
+const GOOGLE_MUTANT_URL = '/vendor/Leaflet.GoogleMutant.js'
 
 export default {
   head() { return { 
@@ -80,26 +91,23 @@ export default {
       layersPosition: 'topright',
       attributionPrefix: 'ElectroTallinn Map',
       report: {},
+      mapInitialized: false,
+      baseLayers: null,
+      layersControl: null,
+      defaultLayer: null,
+      userChangedBaseLayer: false
     }
-  },
-  created() {
-    this.$loadScript(`https://unpkg.com/leaflet.gridlayer.googlemutant@latest/dist/Leaflet.GoogleMutant.js`)
-      .then(() => {
-        console.log('loaded')
-      })
-      .catch(() => {
-        // Failed to fetch script
-      })
-    this.$loadScript(`https://maps.googleapis.com/maps/api/js?key=${this.$config.googleKey}`)
-      .then(() => {
-        this.initLeaflet()
-      })
-      .catch(() => {
-        // Failed to fetch script
-      })
   },
   mounted () {
     window.handleReport = this.handleReport;
+    window.addEventListener('resize', this.handleResize);
+    // safety net: initMap() is idempotent and is normally called by l-map's `ready`
+    this.$nextTick(() => this.initMap());
+  },
+  beforeDestroy () {
+    window.removeEventListener('resize', this.handleResize);
+    if (this.resizeTimer) clearTimeout(this.resizeTimer);
+    if (this.layersControl) this.layersControl.remove();
   },
   methods: {
     handleReport (locationId) {
@@ -121,36 +129,133 @@ export default {
         else marker.options.visible = false;
       }
     },
-    initLeaflet () {
-      this.map = this.$refs.etMap.mapObject
+    // Called by the `ready` event of l-map (and safe to call again).
+    initMap () {
+      if (this.mapInitialized) return;
+
+      const mapComponent = this.$refs.etMap;
+      if (!mapComponent || !mapComponent.mapObject) {
+        // l-map is rendered inside <client-only> and can appear a bit later
+        this.mapInitAttempts = (this.mapInitAttempts || 0) + 1;
+        if (this.mapInitAttempts <= 20) {
+          setTimeout(() => this.initMap(), 100);
+        } else {
+          console.error('[map] l-map is not ready, map is not initialized');
+        }
+        return;
+      }
+
+      this.map = mapComponent.mapObject;
+      this.mapInitialized = true;
+
+      // OSM-based layers are available immediately: the map must stay usable
+      // even if the Google Maps scripts are slow, blocked or over quota.
+      this.baseLayers = {
+        "OpenStreetMap": this.createTileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; <a target="_blank" href="http://osm.org/copyright">OpenStreetMap</a> contributors' }),
+        "CyclOSM": this.createTileLayer('https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png', { attribution: 'Data: &copy; <a href="http://www.openstreetmap.org/copyright">OSM</a> | Style: &copy; <a href="https://www.cyclosm.org/">CyclOSM</a>' }),
+        "OpenCycleMap": this.createTileLayer('https://tile.thunderforest.com/cycle/{z}/{x}/{y}.png?apikey=ab33ec8d18874ee9b2f66b18513a1cc3', { attribution: 'Data: &copy; <a href="http://www.openstreetmap.org/copyright">OSM</a> | Style: &copy; <a href="https://www.opencyclemap.org/">OCM</a>' })
+      };
+
+      this.defaultLayer = this.baseLayers["OpenStreetMap"];
+      this.map.addLayer(this.defaultLayer);
+      this.map.on('baselayerchange', (e) => {
+        this.userChangedBaseLayer = true;
+        this.defaultLayer = e.layer;
+      });
+
+      this.refreshLayersControl();
+      this.loadMarkers();
+
+      // Google layers are attached as soon as both scripts are loaded;
+      // ET⚡️Map becomes the default base layer unless the user has already
+      // switched to another layer manually.
+      this.loadGoogleLayers().then((googleLayers) => {
+        if (googleLayers) this.addGoogleLayers(googleLayers);
+      });
+    },
+    async loadGoogleLayers () {
+      const googleKey = this.$config.googleKey;
+      if (!googleKey) {
+        console.warn('[map] GOOGLE_KEY is not configured, Google layers are disabled');
+        return null;
+      }
+
+      try {
+        await Promise.all([
+          this.loadScript(GOOGLE_MUTANT_URL),
+          this.loadScript(`https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(googleKey)}`)
+        ]);
+      } catch (error) {
+        console.warn('[map] Google Maps scripts failed to load, using OpenStreetMap only', error);
+        return null;
+      }
+
+      if (!window.google || !window.google.maps || !L.gridLayer || typeof L.gridLayer.googleMutant !== 'function') {
+        console.warn('[map] Google Maps API is unavailable, using OpenStreetMap only');
+        return null;
+      }
+
+      try {
+        // for ggl maps valid values are 'roadmap', 'satellite', 'terrain' and 'hybrid'
+        return {
+          "ET⚡️Map": new L.gridLayer.googleMutant({ type: "roadmap", styles: mapStyle }),
+          "Google Road": new L.gridLayer.googleMutant({ type: "roadmap" }),
+          "Google Hybrid": new L.gridLayer.googleMutant({ type: "hybrid" })
+        };
+      } catch (error) {
+        console.warn('[map] failed to create Google layers, using OpenStreetMap only', error);
+        return null;
+      }
+    },
+    addGoogleLayers (googleLayers) {
+      if (!this.map || !this.baseLayers) return;
+
+      // keep the original order of the layers menu: Google layers go first
+      this.baseLayers = Object.assign({}, googleLayers, this.baseLayers);
+      this.refreshLayersControl();
+
+      if (this.userChangedBaseLayer || !this.defaultLayer) return;
+
+      const etMap = googleLayers["ET⚡️Map"];
+      if (this.defaultLayer !== etMap) {
+        this.map.removeLayer(this.defaultLayer);
+        this.defaultLayer = etMap;
+        this.map.addLayer(etMap);
+      }
+    },
+    refreshLayersControl () {
+      if (this.layersControl) this.layersControl.remove();
+      this.layersControl = L.control.layers(this.baseLayers, null, { collapsed: true }).addTo(this.map);
+    },
+    // Loads a script once (reused for repeated calls) and retries once on failure
+    loadScript (url) {
+      if (!this.scriptPromises) this.scriptPromises = {};
+      if (!this.scriptPromises[url]) {
+        this.scriptPromises[url] = new Promise((resolve, reject) => {
+          const attempt = (tryNumber) => {
+            this.$loadScript(url)
+              .then(resolve)
+              .catch((error) => {
+                // a failed <script> tag stays in the DOM: remove it before retrying
+                this.$unloadScript(url).catch(() => {});
+                if (tryNumber < 2) {
+                  setTimeout(() => attempt(tryNumber + 1), 1000);
+                } else {
+                  reject(error);
+                }
+              });
+          };
+          attempt(1);
+        });
+      }
+      return this.scriptPromises[url];
+    },
+    loadMarkers () {
       const apiUrl = this.$config.apiUrl
 
       this.$axios
         .get(apiUrl + '/locations')
         .then((response) => {
-
-          // for ggl maps valid values are 'roadmap', 'satellite', 'terrain' and 'hybrid'
-          const gglEt = new L.gridLayer.googleMutant({ type: "roadmap", styles: mapStyle })
-          const gglRoad = new L.gridLayer.googleMutant({ type: "roadmap",  })
-          const gglHybrid = new L.gridLayer.googleMutant({ type: "hybrid" })
-          const OpenStreetMap = new L.TileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; <a target="_blank" href="http://osm.org/copyright">OpenStreetMap</a> contributors' });
-          const CyclOSM = new L.TileLayer('https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png', { attribution: 'Data: &copy; <a href="http://www.openstreetmap.org/copyright">OSM</a> | Style: &copy; <a href="https://www.cyclosm.org/">CyclOSM</a>' });
-          const OpenCycleMap = new L.TileLayer('https://tile.thunderforest.com/cycle/{z}/{x}/{y}.png?apikey=ab33ec8d18874ee9b2f66b18513a1cc3', { attribution: 'Data: &copy; <a href="http://www.openstreetmap.org/copyright">OSM</a> | Style: &copy; <a href="https://www.opencyclemap.org/">OCM</a>' });
-
-          let baseLayers = {
-            "ET⚡️Map": gglEt,
-            "Google Road": gglRoad,
-            "Google Hybrid": gglHybrid,
-            "OpenStreetMap": OpenStreetMap,
-            "CyclOSM": CyclOSM,
-            "OpenCycleMap": OpenCycleMap,
-          };
-
-          let layersControl = L.control.layers(baseLayers, null, { collapsed:true });
-          layersControl.addTo(this.map);
-
-          this.map.addLayer(gglEt);
-
           for (const location of response.data) {
             let iconOptions = {
               iconUrl: this.$locationIcons[location.type],
@@ -185,8 +290,60 @@ export default {
             this.markersAll.push(marker);
           }
         })
+        .catch((error) => {
+          console.error('[map] failed to load locations', error);
+        });
+    },
+    createTileLayer (url, options = {}) {
+      const layer = L.tileLayer(url, Object.assign({
+        // keep more tiles around the viewport, so panning does not show empty
+        // squares while the new tiles are still loading
+        keepBuffer: 4
+      }, options));
+
+      // Leaflet never retries a failed tile, so it stays blank until the map is
+      // moved again. Re-request it a few times with an increasing delay.
+      layer.on('tileerror', (e) => {
+        const tile = e.tile;
+        const key = e.coords.z + '/' + e.coords.x + '/' + e.coords.y;
+
+        // tile elements are reused for other coordinates, reset counters then
+        if (tile.dataset.retryKey !== key) {
+          tile.dataset.retryKey = key;
+          tile.dataset.retryCount = '0';
+          tile.dataset.retryUrl = tile.src;
+        }
+
+        const attempt = Number(tile.dataset.retryCount || 0);
+        if (attempt >= TILE_RETRIES) return;
+
+        tile.dataset.retryCount = String(attempt + 1);
+        const retryUrl = tile.dataset.retryUrl;
+
+        setTimeout(() => {
+          // the tile could have been reused for another position in the meantime
+          if (tile.dataset.retryKey !== key) return;
+          tile.src = retryUrl + (retryUrl.indexOf('?') === -1 ? '?' : '&') + 'retry=' + (attempt + 1);
+        }, TILE_RETRY_DELAY * Math.pow(2, attempt));
+      });
+
+      layer.on('tileload', (e) => {
+        delete e.tile.dataset.retryKey;
+        delete e.tile.dataset.retryCount;
+      });
+
+      return layer;
+    },
+    handleResize () {
+      // Leaflet does not reload tiles when only the viewport size changes
+      // (mobile address bar, window resize)
+      if (this.resizeTimer) clearTimeout(this.resizeTimer);
+      this.resizeTimer = setTimeout(() => {
+        if (this.map) this.map.invalidateSize();
+      }, 250);
     },
     getUserPos () {
+      if (!this.map) return;
       const map = this.map
       map.locate({
         setView: true,
