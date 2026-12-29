@@ -1,6 +1,9 @@
 const express = require('express');
 const cookieParser = require("cookie-parser");
-require('dotenv').config();
+const path = require('path');
+// .env лежит в корне проекта (на уровень выше api/). Читаем его явно по пути,
+// чтобы не зависеть от cwd процесса (pm2/nginx/ручной запуск из другого каталога).
+require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
 
 const homeController = require('./controller/HomeController');
 const authenticationController = require('./controller/AuthenticationController');

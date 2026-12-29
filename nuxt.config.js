@@ -46,7 +46,12 @@ export default {
     // https://go.nuxtjs.dev/eslint
     //'@nuxtjs/eslint-module',
     '@nuxtjs/moment',
-    '@nuxtjs/dotenv',
+    // ВАЖНО: '@nuxtjs/dotenv' здесь подключать нельзя.
+    // Этот модуль копирует ВСЕ переменные из .env в nuxt `env`, а webpack
+    // (DefinePlugin) инлайнит их в сборку (.nuxt/utils.js, серверный бандл) —
+    // так в билд попадали DB_PASS и TELEGRAM_TOKEN.
+    // Nuxt 2 сам читает .env в process.env при сборке/старте (@nuxt/config → loadEnv),
+    // а API дополнительно подгружает его через dotenv в рантайме (api/rest.js).
     '@nuxtjs/device',
     '@nuxtjs/svg'
     //'@aceforth/nuxt-optimized-images'

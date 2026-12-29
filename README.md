@@ -56,6 +56,22 @@ yarn generate                # статическая генерация в dist
 | `GOOGLE_TAG_MANAGER_ID` | нет | GTM, по умолчанию `GTM-WCXP8ZF` |
 | `MC_MAP_IP` | нет | IP сервера Minecraft для карты |
 
+Значения читаются **в рантайме**, а не вшиваются в сборку:
+
+- `api/` — `dotenv.config()` в `api/rest.js` (явный путь `../.env` от каталога `api/`);
+- `nuxt.config.js` — Nuxt 2 сам подгружает `.env` в `process.env` перед чтением конфига
+  (`@nuxt/config` → `loadEnv`), поэтому `publicRuntimeConfig`, `server.port` и `proxy`
+  получают значения из `.env` на этапе сборки/старта.
+
+> ⚠️ Не подключайте `@nuxtjs/dotenv`: этот модуль копирует **все** переменные `.env`
+> в опцию `env` конфига Nuxt, а webpack инлайнит их в сборку (`.nuxt/utils.js` и
+> серверный бандл) — так в билд попадали `DB_PASS` и `TELEGRAM_TOKEN`.
+> Секреты (`DB_*`, `TELEGRAM_TOKEN`) не должны попадать в `publicRuntimeConfig`
+> и в `env` — только `process.env` на сервере.
+
+Проверка после сборки: `grep -rn "DB_PASS\|TELEGRAM_TOKEN" .nuxt` не должен ничего находить,
+а в `.nuxt/utils.js` должно остаться `env: {}`.
+
 ## Скрипты
 
 | Команда | Что делает |
